@@ -57,6 +57,7 @@ version is rejected. The output differs from stock in exactly these places:
 | Audio floor | 3 | The LFO evaluator's pass check without its two DDR calls ([LFO pass check](#lfo-pass-check)); the tape track's playback and mixing skipped while the tape is silent ([idle tape](#idle-tape)); exact, with [`block_trims`](cpu-capabilities.md#block_trims) |
 | Aux tracks | 13 | Lets a track control machine take over aux track 12 (CV): its chooser on Shift + M1 (the effect list on the sends), its presets on Shift + track key, its page on M1, its parameter names on the LFO's destinations, its own LFO whichever track is selected, and CV and gate kept silent; four MTP allowlist edits show the user's aux presets |
 | Aux Shift menu | 1 shared | Reuses the existing Shift + M1 dispatch for aux machine choices and the optional input-monitoring preference |
+| Third send | 9, and 5 of the aux controller's sites shared | A send effect on Aux 5, run before its processor, with its Input's send position, effect list, pages, bypass and icon ([third send](#third-send)); linked only with a [`third_send` extension](extensions.md#third-send) |
 | Automatic input envelope | 1 optional | Fades only live-input scratch before dry/FX additions, preserving manual monitoring and stock protection |
 | Preset scan | 1 | Hides factory presets whose engine the build does not install ([presets](#presets)) |
 | Startup label | 1 | Shows `OPEN <version>-1.2.1` at boot, `<version>` from [`VERSION`](../VERSION), through the stock startup text renderer |
@@ -1102,6 +1103,17 @@ tracks. The shared LFO retains the track's existing LFO settings.
 Project load/new-project callbacks discard transient overlay bookkeeping
 without dereferencing stock's project during deserialization.
 
+The [third send](#third-send) uses five of these sites too: the page
+(`8c08f540`), Shift + track key (`8c08f610`) and unshifted keys (`8c08fd30`), in
+the `aux_controller` service, and Shift + M1 (`8c08f6ec`) and turns
+(`8c08fa14`), in `aux_menu`. Each site has one hook (`symbols`): in a build with
+the aux service or the input overlay, theirs, whose handlers
+([`aux_tracks.cpp`](../sdk/platform/opxy-1.2.1/aux_tracks.cpp),
+[`aux_menu.cpp`](../sdk/platform/opxy-1.2.1/aux_menu.cpp)) ask the third send
+first through `sdk_third_send`, which its startup fills in; otherwise the third
+send's own stubs, which make the same entry and exit. The two act on different
+tracks (machines on 12, the third send on 13), so at most one answers.
+
 **Presets.** Stock's instrument preset browser is a folder browser: the
 factory's `content/presets/<category>/<name>.json` and the user's
 `/fat32/presets/<folder>/` (presets as `<name>.preset/patch.json`), each naming
@@ -1122,6 +1134,72 @@ without losing a stock path: both sample folder depths share one folder
 pattern (`840ae32c`), freeing `840ae308` for `^/aux_presets/?[\w\- #-)]*$`; the
 `.aiff` and `.aifc` patterns of preset folders share one file pattern
 (`840aedfc`), freeing `840aee6c` for the user's aux preset files.
+
+## Third send
+
+A send effect on Aux 5 (track 13, stock index 12: the audio input), in
+[`third_send.cpp`](../sdk/platform/opxy-1.2.1/third_send.cpp) with its stubs in
+[`third_send_hooks.s`](../sdk/platform/opxy-1.2.1/third_send_hooks.s); a
+[`third_send` extension](extensions.md#third-send) supplies what Aux 5's
+gestures do on send. Each track's aux send is its send level; the track's Level
+and Mix set the return.
+
+- **Input:** the Input encoder stores one of ten buckets, two per stock input,
+  each at its centre. Of main out's (0.8..1), 0.85 stays main out, whose case
+  leaves silence in the track's input buffer (`11b00d48`); 0.95 is send. No
+  stock reader changes. Live input processes only sources 0..2, so it never
+  runs on send.
+- **Audio:** `8d51234e` is the mixer's call of Aux 5's processor `8d50fdc0`, once
+  per block, after it has summed tracks 1-8 into the aux bus (64 interleaved
+  stereo frames, whose address the mixer keeps at `[SP + 0x54]`). The stub calls
+  the stage with the processor's first two arguments and the bus, then the
+  processor with the caller's arguments. On send the stage runs the bus through
+  the chosen effect into the input buffer. The aux bus runs 2^11 above the FX
+  buses (measured), so the effect gets the bus `>> 11`, stock's FX bus level,
+  and its return goes back `<< 11`, saturating: linear effects don't care, but
+  dist and lofi saturate at the bus's level.
+- **The effect:** one 480-byte object, built from the effect's record
+  ([relocated table](#send-effects)): stock's as FX II's slot 15, the
+  collection's as slot 12, whose adapter asks `scratch` for slot 15's memory
+  and reads Aux 5's shift row. While its `init` runs, the allocator's next
+  address (`84a50b90`) is moved up by the most an effect may ask for (512 KiB),
+  which FX II's own effect never reaches, then put back. With `l2_data` the
+  third send's effect still takes stock's scratch, never a region the loader
+  offered a send. A record without a factory leaves the return silent.
+- **Silence gate:** after about 6 s (4096 blocks) with the bus and the return
+  below about -114 dBFS, the effect stops running until the bus carries signal.
+- **Storage:** the choice is word 7, `0x53000000` plus the effect ID, with
+  `0x100` for the bypass and `0x200` once all eight controls are stored; the
+  controls are words 4, 5, 6, 37, 49, 50, 53 and 54, the shift row word 36, as on
+  the sends. Stock saves them all with the project and no stock page reaches
+  them. A word that isn't tagged, or names an effect the build lacks, means
+  stock delay with its defaults. A project with the choice but not `0x200`
+  plays and shows its first three controls, the rest at their defaults. The
+  [project companion](projects.md) doesn't map word 7, so an SDK effect's
+  number must stay the same between builds (`--layout`).
+- **Effects:** the generated
+  [`third_send_table.cpp`](../sdk/platform/opxy-1.2.1/third_send_table.cpp.in)
+  lists the stock catalog's `fx_types`, then each send effect in the build
+  (at most 32). The GUI lists only effects whose `ready()` holds; the audio side
+  can't ask it (an effect with its own display is ready only once the GUI's pages
+  are), so it checks the record instead.
+- **Pages:** on send, M1 shows the chosen effect's own page when it has one
+  (the record's page, word 3), whose encoders, presses and shift row edit the
+  words above through the send page's handlers
+  ([`synth_controls.cpp`](../sdk/platform/opxy-1.2.1/synth_controls.cpp)), the
+  words past the first eight through stock's step (`8d5ad2e8`) and set, never
+  locked; otherwise stock's FX page (21), whose encoders 1-3 edit words 4..6 and
+  4 the track's Level (word 41), captioned so. Arriving on M1 shows the effect;
+  the Input page stays up while its Input encoder turns.
+
+| Site | Does |
+| --- | --- |
+| `8d51234e` | The stage, before Aux 5's processor |
+| `8c08f540`, `8c08fa14`, `8c08fd30`, `8c08f6ec`, `8c08f610` | Shared [aux controller](#aux-tracks) sites: the effect's page and its turns on send; M1, Shift + M1 and Shift + Aux 5's key go to the extension |
+| `8d53b5ac`, `8d53b5c0`, `8d53b83e` | The FX page's parameter vector, effect ID and name, on track 13 on that page; its badge reads the extension's text |
+| `8c08f7d2` | Encoder 1's press on the Input page goes to the extension instead of toggling the input flag, which follows the saved bypass on send |
+| `8d5299a0` | The Input page shows the saved bypass |
+| `8d529730`, `8d529742`, `8d529a80` | With `aux_track.svg` artwork holding a sixth icon in `inputs` and `inputs_inactive`, shows it on send in place of main out's; with stock's five, nothing changes |
 
 ## Aux Brain
 
